@@ -10,6 +10,13 @@
 (define-constant ERR_INVALID_RECIPIENT (err u109))
 (define-constant ERR_INVALID_WEATHER_DATA (err u110))
 
+(define-constant ERR_NO_ACTIVE_LOAN (err u202))
+(define-constant ERR_REPUTATION_TOO_LOW (err u203))
+
+(define-data-var min-reputation-score uint u0)
+(define-data-var max-reputation-score uint u1000)
+(define-data-var reputation-threshold-large-loan uint u500)
+
 (define-data-var contract-owner principal tx-sender)
 (define-data-var total-treasury uint u0)
 (define-data-var farmer-count uint u0)
@@ -268,3 +275,106 @@
       current-block: stacks-block-height
     })
     none))
+
+(define-map farmer-reputation principal
+  {
+    score: uint,
+    loans-taken: uint,
+    loans-repaid: uint,
+    total-borrowed: uint,
+    total-repaid: uint,
+    active-loan-amount: uint,
+    last-activity: uint
+  })
+
+(define-map repayment-history 
+  {farmer: principal, loan-index: uint}
+  {
+    original-amount: uint,
+    repaid-amount: uint,
+    interest-paid: uint,
+    repaid-at: uint
+  })
+
+(define-read-only (get-farmer-reputation (farmer principal))
+  (map-get? farmer-reputation farmer))
+
+(define-read-only (get-repayment-record (farmer principal) (loan-index uint))
+  (map-get? repayment-history {farmer: farmer, loan-index: loan-index}))
+
+(define-read-only (calculate-max-borrowable (farmer principal))
+  (let (
+    (reputation-data (unwrap! (map-get? farmer-reputation farmer) u0))
+    (base-limit u100000)
+    (score (get score reputation-data))
+  )
+    (if (>= score (var-get reputation-threshold-large-loan))
+      (* base-limit u5)
+      (if (>= score u200)
+        (* base-limit u2)
+        base-limit))))
+
+(define-read-only (has-active-loan (farmer principal))
+  (match (map-get? farmer-reputation farmer)
+    reputation (> (get active-loan-amount reputation) u0)
+    false))
+
+(define-public (initialize-reputation (farmer principal))
+  (begin
+    (asserts! (is-none (map-get? farmer-reputation farmer)) (err u204))
+    (map-set farmer-reputation farmer
+      {
+        score: u100,
+        loans-taken: u0,
+        loans-repaid: u0,
+        total-borrowed: u0,
+        total-repaid: u0,
+        active-loan-amount: u0,
+        last-activity: stacks-block-height
+      })
+    (ok true)))
+
+(define-public (record-loan (farmer principal) (amount uint))
+  (let (
+    (reputation-data (unwrap! (map-get? farmer-reputation farmer) ERR_NOT_FARMER))
+  )
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (map-set farmer-reputation farmer
+      (merge reputation-data {
+        loans-taken: (+ (get loans-taken reputation-data) u1),
+        total-borrowed: (+ (get total-borrowed reputation-data) amount),
+        active-loan-amount: (+ (get active-loan-amount reputation-data) amount),
+        last-activity: stacks-block-height
+      }))
+    (ok true)))
+
+(define-public (record-repayment (farmer principal) (amount uint) (interest uint))
+  (let (
+    (reputation-data (unwrap! (map-get? farmer-reputation farmer) ERR_NOT_FARMER))
+    (total-repayment (+ amount interest))
+    (active-loan (get active-loan-amount reputation-data))
+    (new-score (+ (get score reputation-data) u50))
+    (loan-index (get loans-repaid reputation-data))
+  )
+    (asserts! (> active-loan u0) ERR_NO_ACTIVE_LOAN)
+    (asserts! (>= total-repayment active-loan) ERR_INVALID_AMOUNT)
+    
+    (map-set repayment-history {farmer: farmer, loan-index: loan-index}
+      {
+        original-amount: active-loan,
+        repaid-amount: amount,
+        interest-paid: interest,
+        repaid-at: stacks-block-height
+      })
+    
+    (map-set farmer-reputation farmer
+      (merge reputation-data {
+        score: (if (<= new-score (var-get max-reputation-score)) 
+                 new-score 
+                 (var-get max-reputation-score)),
+        loans-repaid: (+ loan-index u1),
+        total-repaid: (+ (get total-repaid reputation-data) total-repayment),
+        active-loan-amount: u0,
+        last-activity: stacks-block-height
+      }))
+    (ok true)))
