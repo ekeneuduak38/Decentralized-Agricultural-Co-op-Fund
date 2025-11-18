@@ -13,6 +13,12 @@
 (define-constant ERR_NO_ACTIVE_LOAN (err u202))
 (define-constant ERR_REPUTATION_TOO_LOW (err u203))
 
+(define-constant ERR_MILESTONE_NOT_FOUND (err u111))
+(define-constant ERR_MILESTONE_ALREADY_VERIFIED (err u112))
+(define-constant ERR_ALL_MILESTONES_COMPLETED (err u113))
+(define-constant ERR_PREVIOUS_MILESTONE_INCOMPLETE (err u114))
+(define-constant ERR_INVALID_MILESTONE_COUNT (err u115))
+
 (define-data-var min-reputation-score uint u0)
 (define-data-var max-reputation-score uint u1000)
 (define-data-var reputation-threshold-large-loan uint u500)
@@ -377,4 +383,123 @@
         active-loan-amount: u0,
         last-activity: stacks-block-height
       }))
+    (ok true)))
+
+(define-map milestone-requests uint
+  {
+    farmer: principal,
+    total-amount: uint,
+    purpose: (string-ascii 100),
+    created-at: uint,
+    total-milestones: uint,
+    completed-milestones: uint,
+    active: bool
+  })
+
+(define-map milestones {request-id: uint, milestone-index: uint}
+  {
+    description: (string-ascii 80),
+    amount: uint,
+    verified: bool,
+    verified-by: (optional principal),
+    verified-at: (optional uint)
+  })
+
+(define-data-var milestone-request-nonce uint u0)
+
+(define-read-only (get-milestone-request (request-id uint))
+  (map-get? milestone-requests request-id))
+
+(define-read-only (get-milestone (request-id uint) (milestone-index uint))
+  (map-get? milestones {request-id: request-id, milestone-index: milestone-index}))
+
+(define-read-only (get-next-milestone (request-id uint))
+  (match (map-get? milestone-requests request-id)
+    request-data
+    (some (+ (get completed-milestones request-data) u1))
+    none))
+
+(define-public (create-milestone-request 
+  (purpose (string-ascii 100))
+  (milestone-descriptions (list 5 (string-ascii 80)))
+  (milestone-amounts (list 5 uint)))
+  (let (
+    (sender tx-sender)
+    (request-id (+ (var-get milestone-request-nonce) u1))
+    (milestone-count (len milestone-descriptions))
+    (total-amount (fold + milestone-amounts u0))
+  )
+    (asserts! (is-farmer sender) ERR_NOT_FARMER)
+    (asserts! (and (> milestone-count u0) (<= milestone-count u5)) ERR_INVALID_MILESTONE_COUNT)
+    (asserts! (is-eq milestone-count (len milestone-amounts)) ERR_INVALID_AMOUNT)
+    (asserts! (<= total-amount (var-get total-treasury)) ERR_INSUFFICIENT_FUNDS)
+    
+    (map-set milestone-requests request-id
+      {
+        farmer: sender,
+        total-amount: total-amount,
+        purpose: purpose,
+        created-at: stacks-block-height,
+        total-milestones: milestone-count,
+        completed-milestones: u0,
+        active: true
+      })
+    
+    (set-milestone-data 
+      {request-id: request-id, descriptions: milestone-descriptions, amounts: milestone-amounts, index: u0}
+      true)
+    
+    (var-set milestone-request-nonce request-id)
+    (ok request-id)))
+
+(define-private (set-milestone-data 
+  (data {request-id: uint, descriptions: (list 5 (string-ascii 80)), amounts: (list 5 uint), index: uint})
+  (acc bool))
+  (let (
+    (desc (element-at (get descriptions data) (get index data)))
+    (amt (element-at (get amounts data) (get index data)))
+  )
+    (if (and (is-some desc) (is-some amt))
+      (begin
+        (map-set milestones {request-id: (get request-id data), milestone-index: (get index data)}
+          {
+            description: (unwrap-panic desc),
+            amount: (unwrap-panic amt),
+            verified: false,
+            verified-by: none,
+            verified-at: none
+          })
+        true)
+      acc)))
+
+(define-public (verify-milestone (request-id uint))
+  (let (
+    (sender tx-sender)
+    (request-data (unwrap! (map-get? milestone-requests request-id) ERR_REQUEST_NOT_FOUND))
+    (next-milestone-index (get completed-milestones request-data))
+    (milestone-data (unwrap! (map-get? milestones {request-id: request-id, milestone-index: next-milestone-index}) ERR_MILESTONE_NOT_FOUND))
+  )
+    (asserts! (is-farmer sender) ERR_NOT_FARMER)
+    (asserts! (get active request-data) ERR_REQUEST_NOT_ACTIVE)
+    (asserts! (not (get verified milestone-data)) ERR_MILESTONE_ALREADY_VERIFIED)
+    (asserts! (>= (var-get total-treasury) (get amount milestone-data)) ERR_INSUFFICIENT_FUNDS)
+    
+    (try! (as-contract (stx-transfer? (get amount milestone-data) tx-sender (get farmer request-data))))
+    
+    (var-set total-treasury (- (var-get total-treasury) (get amount milestone-data)))
+    
+    (map-set milestones {request-id: request-id, milestone-index: next-milestone-index}
+      (merge milestone-data {
+        verified: true,
+        verified-by: (some sender),
+        verified-at: (some stacks-block-height)
+      }))
+    
+    (let ((new-completed (+ next-milestone-index u1)))
+      (map-set milestone-requests request-id
+        (merge request-data {
+          completed-milestones: new-completed,
+          active: (< new-completed (get total-milestones request-data))
+        })))
+    
     (ok true)))
